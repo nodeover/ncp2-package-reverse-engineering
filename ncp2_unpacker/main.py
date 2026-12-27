@@ -1,180 +1,138 @@
+"""List or extract the files in an NCP or NCP2 package. See README.md for the format."""
 import argparse
-import binascii
-import os.path
+import re
+import struct
+import sys
+from pathlib import Path
+from typing import NamedTuple
+
+HEADER_STRING = b'ARESNPQ_Test'
+COMMAND_START = b'PSa\x10d\x00\x00\x00'
+COMMAND_END = b'\x00\x00PE'
+COMMANDS = (b'INFO', b'FTBL', b'DATA')
+FILE_ENTRY = struct.Struct('<44s5I')  # name, offset, zero, length, length again, zero
 
 
-class NCP2Unpacker(object):
-    data_header = {}
-    file_list = []
-    file_data = {}
-    cmd_offsets = {}
-    valid_data = {}
-    valid_data['file_type'] = None
-    valid_data['unknown_padding_1'] = None  # binascii.unhexlify(b'0100200403000300') or 0100200404000300 (ncp)
-    valid_data['unknown_padding_2'] = binascii.unhexlify(b'0000000000000000')
-    valid_data['unknown_string'] = b'ARESNPQ_Test'
-    fp = None
-    debug = True
+class PackageError(Exception):
+    """The file is not a package this program can read."""
 
-    def print(self, message):
-        '''
-        print message
-        :param message:message
-        :return: None
-        '''
-        if self.debug:
-            print(message)
 
-    def load_cmd(self):
-        '''
-        load command block
-        :param fp: file pointer
-        :return: [cmd_name, offset, length]
-        '''
-        cmd_name = self.fp.read(4).decode('ascii')
-        if cmd_name not in ['INFO', 'FTBL', 'DATA']:
-            raise Exception("unexpected command loaded. [{} at {}]".format(cmd_name, self.fp.tell()))
-        length = int.from_bytes(self.fp.read(4), byteorder='little')
-        offset = self.fp.tell()
-        self.fp.seek(offset + length)
+class PackedFile(NamedTuple):
+    name: str  # safe to use as a file name, and unique in the package
+    data: bytes
 
-        # command end check
-        if self.fp.read(4) != binascii.unhexlify(b'00005045'):  # (null)(null)PE
-            raise Exception("incorrect data length! ({})".format(cmd_name))
 
-        return cmd_name, offset, length
+def read_commands(package):
+    """Return the data block of each command in the package."""
+    if package.startswith(b'NPQF'):
+        position = 4
+    elif package.startswith(b'RIFFNPQF'):
+        position = 8
+    else:
+        raise PackageError('not an NCP or NCP2 package')
 
-    def load_meta(self):
-        '''
-        load metadata
-        :return:
-        '''
-        self.print("reading header data...")
-        # 1. file_type
-        h_file_type = self.fp.read(4)
-        if h_file_type == b'NPQF':
+    # 8 unknown bytes that differ between packages, a fixed string, 8 zero bytes
+    if package[position + 8:position + 28] != HEADER_STRING + bytes(8):
+        raise PackageError('unexpected header')
+    position += 28
+
+    commands = {}
+    while position < len(package):
+        start = position + 16
+        if package[position:position + 8] != COMMAND_START or start > len(package):
+            raise PackageError(f'expected a command at byte {position}')
+        name, length = struct.unpack_from('<4sI', package, position + 8)
+        if name not in COMMANDS:
+            raise PackageError(f'unknown command {name!r} at byte {position}')
+        if name in commands:
+            raise PackageError(f'more than one {name.decode()} command')
+        end = start + length
+        if package[end:end + 4] != COMMAND_END:
+            raise PackageError(f'{name.decode()} command is damaged or cut off')
+        commands[name] = package[start:end]
+        position = end + 4
+    return commands
+
+
+def safe_name(raw, number):
+    """Turn a stored name into a plain file name that cannot leave the output folder."""
+    raw = raw.split(b'\x00', 1)[0]
+    for encoding in ('utf-8', 'cp949'):
+        try:
+            name = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
             pass
-        elif h_file_type == b'RIFF':
-            h_file_type_more = self.fp.read(4)
-            if h_file_type_more == b'NPQF':
-                h_file_type += h_file_type_more
-            else:
-                raise Exception("Cannot recognize file type. (2)")
+    else:
+        name = ''
+    name = re.split(r'[/\\]', name)[-1]
+    name = re.sub(r'[\x00-\x1f\x7f<>:"|?*]', '_', name).rstrip('. ')
+    return name or f'file_{number}'
+
+
+def read_package(package):
+    """Return the files in a package, given its contents as bytes."""
+    commands = read_commands(package)
+    for name in (b'FTBL', b'DATA'):
+        if name not in commands:
+            raise PackageError(f'no {name.decode()} command')
+    table, data = commands[b'FTBL'], commands[b'DATA']
+    if len(table) % FILE_ENTRY.size:
+        raise PackageError('unexpected file table size')
+
+    files = []
+    used = set()
+    for number, entry in enumerate(FILE_ENTRY.iter_unpack(table), 1):
+        raw_name, offset, _, length, length_again, _ = entry
+        name = safe_name(raw_name, number)
+        if length != length_again:
+            raise PackageError(f'the two lengths of {name} differ')
+        if offset + length > len(data):
+            raise PackageError(f'{name} is outside the data block')
+
+        # Compare in lower case: many file systems ignore case.
+        path, copy = Path(name), 2
+        while name.lower() in used:
+            name = f'{path.stem}_{copy}{path.suffix}'
+            copy += 1
+        used.add(name.lower())
+        files.append(PackedFile(name, data[offset:offset + length]))
+    return files
+
+
+def extract(files, folder, overwrite=False):
+    """Write the files to a folder, creating it if needed."""
+    folder = Path(folder)
+    if not overwrite:
+        for file in files:
+            if (folder / file.name).exists():
+                raise FileExistsError(f'{folder / file.name} already exists; use -f to overwrite')
+    folder.mkdir(parents=True, exist_ok=True)
+    for file in files:
+        (folder / file.name).write_bytes(file.data)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Extract the files in an NCP or NCP2 package.')
+    parser.add_argument('package', type=Path, help='package file (.ncp or .ncp2)')
+    parser.add_argument('-o', '--output', type=Path, metavar='FOLDER',
+                        help='output folder (default: package name without its extension)')
+    parser.add_argument('-l', '--list', action='store_true', help='only list the files')
+    parser.add_argument('-f', '--force', action='store_true', help='overwrite existing files')
+    args = parser.parse_args(argv)
+
+    try:
+        files = read_package(args.package.read_bytes())
+        for file in files:
+            print(f'{len(file.data):>10}  {file.name}')
+        if args.list:
+            print(f'{len(files)} files')
         else:
-            raise Exception("Cannot recognize file type.")
-
-        self.insert_data('file_type', h_file_type.decode('ascii'))
-        self.print('1. file_type: {}'.format(self.data_header['file_type']))
-
-        # 2. unknown_padding_1
-        self.insert_data('unknown_padding_1', self.fp.read(8))
-        self.print(
-            '2. unknown_padding_1: {}'.format(binascii.hexlify(self.data_header['unknown_padding_1']).decode('ascii')))
-
-        # 3. unknown_string
-        self.insert_data('unknown_string', self.fp.read(12))
-        self.print('3. h_unknown_string: {}'.format(self.data_header['unknown_string']))
-
-        # 4. unknown_padding_2
-        self.insert_data('unknown_padding_2', self.fp.read(8))
-        self.print(
-            '3. unknown_padding_2: {}'.format(binascii.hexlify(self.data_header['unknown_padding_2']).decode('ascii')))
-
-        # success loaded header
-        self.print('header loaded successfully!')
-
-        return True
-
-    def read_file_list(self, offset, length):
-        file_list = []
-        file_data = {}
-        self.fp.seek(offset)
-        file_cnt = length / 64  # file block size is 64 bytes
-        if file_cnt % 1 != 0:
-            raise Exception('unexpected file block data')
-        file_cnt = int(file_cnt)
-        print('[FILE LIST]')
-        for cnt in range(1, file_cnt + 1):
-            try:
-                filename_binary = self.fp.read(44).replace(b'\x00', b'')
-                file_name = filename_binary.decode('ascii')
-            except Exception as e:
-                pass
-            file_offset = int.from_bytes(self.fp.read(4), byteorder='little') + self.cmd_offsets['DATA'][0]
-            self.fp.read(4)
-            file_length = int.from_bytes(self.fp.read(4), byteorder='little')
-            if file_length != int.from_bytes(self.fp.read(4), byteorder='little'):
-                raise Exception('unexpected file offset data')
-            self.fp.read(4)
-            print(f'{cnt}\t{file_name}')
-            file_list.append(file_name)
-            file_data[file_name] = {
-                'offset': file_offset,
-                'length': file_length
-            }
-        return file_list, file_data
-
-    def save_data_to_file(self, filename, save_path):
-        '''
-        save data to file
-        :param filename: file name.
-        :param save_path: output save path.
-        :return:
-        '''
-        at_file_data = self.file_data[filename]
-        self.fp.seek(at_file_data['offset'])
-        file_binary = self.fp.read(at_file_data['length'])
-
-        with open(save_path, 'wb') as file:
-            file.write(file_binary)
-
-    def insert_data(self, key, data):
-        '''
-        insert data
-        :param key: data key
-        :param data: data
-        :return:
-        '''
-        # validate data
-        if self.valid_data[key] and self.valid_data[key] != data:
-            raise Exception(f'unexpected {key} value!')
-        self.data_header[key] = data
-        return True
-
-    def __init__(self, input_file, save_path):
-        self.fp = open(input_file, 'rb')
-
-        # load metadata
-        self.load_meta()
-
-        # read commands stream
-        self.print('read commands stream...')
-        while True:
-            cmd_prefix = self.fp.read(8)
-            if cmd_prefix != binascii.unhexlify(b'5053611064000000'):  # PSa(0x01)D
-                if len(cmd_prefix) == 0:
-                    self.print("data loaded successfully!")
-                else:
-                    raise Exception('unexpected command prefix loaded.')
-                break
-            cmd_name, cmd_offset, cmd_length = self.load_cmd()
-            self.cmd_offsets[cmd_name] = [cmd_offset, cmd_length]
-
-        self.file_list, self.file_data = self.read_file_list(self.cmd_offsets['FTBL'][0], self.cmd_offsets['FTBL'][1])
-        print('file loaded!')
-
-        for at_filename in self.file_list:
-            save_path_with_filename = os.path.join(
-                save_path,
-                at_filename
-            )
-            self.save_data_to_file(at_filename, save_path_with_filename)
-
-
-def main():
-    input_file = '~/Downloads/music_test.ncp'
-    save_path = '~/Desktop/output'
-    nu = NCP2Unpacker(input_file, save_path)
+            folder = args.output or args.package.with_suffix('')
+            extract(files, folder, args.force)
+            print(f'{len(files)} files extracted to {folder}')
+    except (PackageError, OSError) as error:
+        sys.exit(f'error: {error}')
 
 
 if __name__ == '__main__':
